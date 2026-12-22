@@ -1,0 +1,138 @@
+from netmiko import ConnectHandler
+from getpass import getpass
+import time
+import logging
+
+logging.basicConfig(
+    filename="port_bounce.log",
+    level=logging.INFO,
+    format="%(asctime)s - %(levelname)s - %(message)s"
+)
+
+DEVICE_TYPES = {
+    "cisco": "cisco_ios",
+    "cisco_nxos": "cisco_nxos",
+    "juniper": "juniper_junos",
+    "arista": "arista_eos"
+}
+
+
+def bounce_port(device, interface, delay=5):
+
+    connection = None
+    disabled = False
+
+    try:
+        connection = ConnectHandler(**device)
+
+        vendor = device["device_type"]
+
+        print(f"Connected to {device['host']}")
+        print(f"Target interface: {interface}")
+
+        if vendor == "juniper_junos":
+
+            connection.send_config_set(
+                [f"set interfaces {interface} disable"],
+                exit_config_mode=False
+            )
+            connection.commit()
+            disabled = True
+
+            print("Interface disabled")
+            time.sleep(delay)
+
+            connection.send_config_set(
+                [f"delete interfaces {interface} disable"],
+                exit_config_mode=False
+            )
+            connection.commit()
+            disabled = False
+
+        else:
+
+            connection.send_config_set([
+                f"interface {interface}",
+                "shutdown"
+            ])
+            disabled = True
+
+            print("Interface disabled")
+            time.sleep(delay)
+
+            connection.send_config_set([
+                f"interface {interface}",
+                "no shutdown"
+            ])
+            disabled = False
+
+        logging.info(
+            f"SUCCESS: {device['host']} - {interface}"
+        )
+
+        print("Port bounce completed successfully")
+
+    except Exception as error:
+
+        logging.error(
+            f"FAILED: {device['host']} - {interface}: {error}"
+        )
+
+        print(f"Error: {error}")
+
+    finally:
+
+        if connection:
+            if disabled:
+                print("Attempting interface recovery...")
+                try:
+                    if device["device_type"] == "juniper_junos":
+                        connection.send_config_set(
+                            [f"delete interfaces {interface} disable"],
+                            exit_config_mode=False
+                        )
+                        connection.commit()
+                    else:
+                        connection.send_config_set([
+                            f"interface {interface}",
+                            "no shutdown"
+                        ])
+                except Exception as recovery_error:
+                    logging.critical(
+                        f"RECOVERY FAILED: {recovery_error}"
+                    )
+
+            connection.disconnect()
+
+
+if __name__ == "__main__":
+
+    print("Supported vendors:")
+    print("cisco, cisco_nxos, juniper, arista")
+
+    vendor = input("Vendor: ").strip().lower()
+
+    if vendor not in DEVICE_TYPES:
+        raise ValueError("Unsupported vendor")
+
+    ip = input("Switch IP: ").strip()
+    interface = input("Interface: ").strip()
+
+    username = input("SSH Username: ")
+    password = getpass("SSH Password: ")
+
+    device = {
+        "device_type": DEVICE_TYPES[vendor],
+        "host": ip,
+        "username": username,
+        "password": password
+    }
+
+    confirmation = input(
+        f"Bounce {interface} on {ip}? (yes/no): "
+    )
+
+    if confirmation.lower() == "yes":
+        bounce_port(device, interface)
+    else:
+        print("Operation cancelled")
