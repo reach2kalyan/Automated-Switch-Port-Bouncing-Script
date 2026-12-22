@@ -2,35 +2,101 @@ from netmiko import ConnectHandler
 from getpass import getpass
 import time
 import logging
+import re
 
 logging.basicConfig(
-    filename="port_bounce.log",
+    filename="switch_port_bounce.log",
     level=logging.INFO,
-    format="%(asctime)s - %(levelname)s - %(message)s"
+    format="%(asctime)s | %(levelname)s | %(message)s"
 )
 
-DEVICE_TYPES = {
-    "cisco": "cisco_ios",
-    "cisco_nxos": "cisco_nxos",
-    "juniper": "juniper_junos",
-    "arista": "arista_eos"
+VENDORS = {
+    "1": ("Cisco IOS / IOS-XE", "cisco_ios"),
+    "2": ("Cisco Nexus", "cisco_nxos"),
+    "3": ("Juniper", "juniper_junos"),
+    "4": ("Arista", "arista_eos")
 }
 
+def port_bounce():
 
-def bounce_port(device, interface, delay=5):
+    print("\n===== MULTI-VENDOR SWITCH PORT BOUNCE =====\n")
+
+    hostname = input("Enter Switch Hostname/IP: ").strip()
+
+    print("\nSelect Switch Vendor:")
+    for key, (name, _) in VENDORS.items():
+        print(f"{key}. {name}")
+
+    choice = input("\nEnter Choice (1-4): ").strip()
+
+    if choice not in VENDORS:
+        print("Invalid vendor selection")
+        return
+
+    vendor_name, device_type = VENDORS[choice]
+
+    interface = input("Enter Interface: ").strip()
+
+    if not hostname or not re.fullmatch(r"[A-Za-z0-9_.:-]+", hostname):
+        print("Invalid hostname/IP")
+        return
+
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9/_.:-]*", interface):
+        print("Invalid interface name")
+        return
+
+    # Block obvious management and aggregate interfaces.
+    # This is not a complete production safety policy.
+    blocked = (
+        "mgmt", "management", "fxp", "me0",
+        "vlan", "loopback", "lo0",
+        "port-channel", "po", "ae", "irb"
+    )
+
+    if interface.lower().startswith(blocked):
+        print("Protected interface type. Operation blocked.")
+        return
+
+    username = input("Enter SSH Username: ").strip()
+    password = getpass("Enter SSH Password: ")
+
+    print("\n========== OPERATION DETAILS ==========")
+    print(f"Switch    : {hostname}")
+    print(f"Vendor    : {vendor_name}")
+    print(f"Interface : {interface}")
+    print("Downtime  : 5 seconds minimum")
+    print("=======================================\n")
+
+    confirm = input(
+        "WARNING: This will interrupt connectivity. "
+        "Type YES to continue: "
+    )
+
+    if confirm != "YES":
+        print("Operation cancelled.")
+        return
+
+    device = {
+        "device_type": device_type,
+        "host": hostname,
+        "username": username,
+        "password": password,
+        "timeout": 20
+    }
 
     connection = None
     disabled = False
 
     try:
+        print("\nConnecting to switch...")
+
         connection = ConnectHandler(**device)
 
-        vendor = device["device_type"]
+        print("SSH connection successful.")
 
-        print(f"Connected to {device['host']}")
-        print(f"Target interface: {interface}")
+        if device_type == "juniper_junos":
 
-        if vendor == "juniper_junos":
+            print("Disabling interface...")
 
             connection.send_config_set(
                 [f"set interfaces {interface} disable"],
@@ -39,8 +105,10 @@ def bounce_port(device, interface, delay=5):
             connection.commit()
             disabled = True
 
-            print("Interface disabled")
-            time.sleep(delay)
+            print("Waiting 5 seconds...")
+            time.sleep(5)
+
+            print("Enabling interface...")
 
             connection.send_config_set(
                 [f"delete interfaces {interface} disable"],
@@ -51,14 +119,18 @@ def bounce_port(device, interface, delay=5):
 
         else:
 
+            print("Disabling interface...")
+
             connection.send_config_set([
                 f"interface {interface}",
                 "shutdown"
             ])
             disabled = True
 
-            print("Interface disabled")
-            time.sleep(delay)
+            print("Waiting 5 seconds...")
+            time.sleep(5)
+
+            print("Enabling interface...")
 
             connection.send_config_set([
                 f"interface {interface}",
@@ -66,27 +138,31 @@ def bounce_port(device, interface, delay=5):
             ])
             disabled = False
 
-        logging.info(
-            f"SUCCESS: {device['host']} - {interface}"
-        )
+        print("\nPort bounce commands completed.")
 
-        print("Port bounce completed successfully")
+        logging.info(
+            "SUCCESS | Switch=%s | Vendor=%s | Interface=%s | User=%s",
+            hostname, vendor_name, interface, username
+        )
 
     except Exception as error:
 
-        logging.error(
-            f"FAILED: {device['host']} - {interface}: {error}"
-        )
+        print(f"\nOperation failed: {error}")
 
-        print(f"Error: {error}")
+        logging.error(
+            "FAILED | Switch=%s | Interface=%s | Error=%s",
+            hostname, interface, error
+        )
 
     finally:
 
         if connection:
+
             if disabled:
                 print("Attempting interface recovery...")
+
                 try:
-                    if device["device_type"] == "juniper_junos":
+                    if device_type == "juniper_junos":
                         connection.send_config_set(
                             [f"delete interfaces {interface} disable"],
                             exit_config_mode=False
@@ -97,42 +173,18 @@ def bounce_port(device, interface, delay=5):
                             f"interface {interface}",
                             "no shutdown"
                         ])
+
+                    print("Recovery commands sent.")
+
                 except Exception as recovery_error:
+                    print(f"CRITICAL: Recovery failed: {recovery_error}")
                     logging.critical(
-                        f"RECOVERY FAILED: {recovery_error}"
+                        "RECOVERY FAILED | Switch=%s | Interface=%s | Error=%s",
+                        hostname, interface, recovery_error
                     )
 
             connection.disconnect()
 
 
 if __name__ == "__main__":
-
-    print("Supported vendors:")
-    print("cisco, cisco_nxos, juniper, arista")
-
-    vendor = input("Vendor: ").strip().lower()
-
-    if vendor not in DEVICE_TYPES:
-        raise ValueError("Unsupported vendor")
-
-    ip = input("Switch IP: ").strip()
-    interface = input("Interface: ").strip()
-
-    username = input("SSH Username: ")
-    password = getpass("SSH Password: ")
-
-    device = {
-        "device_type": DEVICE_TYPES[vendor],
-        "host": ip,
-        "username": username,
-        "password": password
-    }
-
-    confirmation = input(
-        f"Bounce {interface} on {ip}? (yes/no): "
-    )
-
-    if confirmation.lower() == "yes":
-        bounce_port(device, interface)
-    else:
-        print("Operation cancelled")
+    port_bounce()
