@@ -18,7 +18,7 @@ Enter Interface: GigabitEthernet1/0/10
 Enter SSH Username: admin
 Enter SSH Password: ********
 
-Switch: blr-sw-01.autodesk.com
+Switch: sw-01.autodesk.com
 Interface: GigabitEthernet1/0/10
 
 WARNING: This operation will temporarily interrupt connectivity.
