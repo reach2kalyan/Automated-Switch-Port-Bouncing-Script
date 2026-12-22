@@ -1,8 +1,9 @@
 from netmiko import ConnectHandler
 from getpass import getpass
-import time
+from datetime import datetime
 import logging
 import re
+import time
 
 logging.basicConfig(
     filename="switch_port_bounce.log",
@@ -13,68 +14,243 @@ logging.basicConfig(
 VENDORS = {
     "1": ("Cisco IOS / IOS-XE", "cisco_ios"),
     "2": ("Cisco Nexus", "cisco_nxos"),
-    "3": ("Juniper", "juniper_junos"),
-    "4": ("Arista", "arista_eos")
+    "3": ("Juniper Junos", "juniper_junos"),
+    "4": ("Arista EOS", "arista_eos")
 }
 
-def port_bounce():
+BLOCKED_PREFIXES = (
+    "mgmt", "management", "fxp", "me0",
+    "vlan", "loopback", "lo0",
+    "port-channel", "po", "ae", "irb"
+)
 
-    print("\n===== MULTI-VENDOR SWITCH PORT BOUNCE =====\n")
 
-    hostname = input("Enter Switch Hostname/IP: ").strip()
+def run_show(conn, command):
+    return conn.send_command(
+        command,
+        read_timeout=30
+    )
 
-    print("\nSelect Switch Vendor:")
-    for key, (name, _) in VENDORS.items():
-        print(f"{key}. {name}")
 
-    choice = input("\nEnter Choice (1-4): ").strip()
+def get_interface_details(conn, vendor, interface):
+    """
+    Collect interface configuration and status.
+    """
+
+    if vendor == "juniper_junos":
+        config = run_show(
+            conn,
+            f"show configuration interfaces {interface} | display set"
+        )
+
+        status = run_show(
+            conn,
+            f"show interfaces {interface} terse"
+        )
+
+        detail = run_show(
+            conn,
+            f"show interfaces {interface} extensive"
+        )
+
+    else:
+        config = run_show(
+            conn,
+            f"show running-config interface {interface}"
+        )
+
+        status = run_show(
+            conn,
+            f"show interface {interface}"
+        )
+
+        detail = status
+
+    return {
+        "config": config,
+        "status": status,
+        "detail": detail
+    }
+
+
+def validate_interface(interface, details, vendor):
+    """
+    Fail closed if the interface cannot be verified.
+    """
+
+    if interface.lower().startswith(BLOCKED_PREFIXES):
+        return False, "Protected interface type"
+
+    config = details["config"]
+    status = details["status"]
+
+    if not config.strip() or not status.strip():
+        return False, "Unable to retrieve interface information"
+
+    errors = (
+        "invalid input",
+        "unknown command",
+        "syntax error",
+        "error:",
+        "not found",
+        "does not exist"
+    )
+
+    combined = (config + "\n" + status).lower()
+
+    if any(error in combined for error in errors):
+        return False, "Interface query returned an error"
+
+    if vendor == "juniper_junos":
+
+        # Explicitly disabled interfaces must not be bounced.
+        if re.search(
+            r"^set interfaces \S+ disable$",
+            config,
+            re.MULTILINE
+        ):
+            return False, "Interface is administratively disabled"
+
+        # Refuse LAG member interfaces.
+        if "802.3ad" in config:
+            return False, "Interface belongs to an aggregated link"
+
+        # This conservative example only allows physical
+        # Ethernet interfaces with confirmed admin/link status.
+        match = re.search(
+            rf"^{re.escape(interface)}\s+(up|down)\s+(up|down)\b",
+            status,
+            re.MULTILINE
+        )
+
+        if not match:
+            return False, "Unable to parse Juniper interface status"
+
+        if match.group(1) != "up":
+            return False, "Interface is administratively down"
+
+    else:
+
+        if re.search(
+            r"^\s*shutdown\s*$",
+            config,
+            re.MULTILINE
+        ):
+            return False, "Interface is administratively disabled"
+
+        if re.search(
+            r"^\s*(channel-group|switchport mode trunk)\b",
+            config,
+            re.MULTILINE
+        ):
+            return False, "Trunk or port-channel member"
+
+        # Refuse interfaces that cannot be positively identified
+        # as administratively enabled.
+        if "administratively down" in status.lower():
+            return False, "Interface is administratively down"
+
+        if not re.search(
+            r"\bis (up|down), line protocol is\b",
+            status,
+            re.IGNORECASE
+        ):
+            return False, "Unable to parse interface status"
+
+    return True, "Pre-check passed"
+
+
+def display_interface_details(hostname, interface, details):
+
+    print("\n========== INTERFACE PRE-CHECK ==========")
+    print(f"Switch    : {hostname}")
+    print(f"Interface : {interface}")
+
+    print("\n--- Configuration ---")
+    print(details["config"])
+
+    print("\n--- Interface Status ---")
+    print(details["status"])
+
+    print("=========================================\n")
+
+
+def change_interface(conn, vendor, interface, disable):
+
+    if vendor == "juniper_junos":
+
+        if disable:
+            command = f"set interfaces {interface} disable"
+        else:
+            command = f"delete interfaces {interface} disable"
+
+        conn.send_config_set(
+            [command],
+            exit_config_mode=False
+        )
+
+        conn.commit()
+
+    else:
+
+        command = "shutdown" if disable else "no shutdown"
+
+        conn.send_config_set([
+            f"interface {interface}",
+            command
+        ])
+
+
+def verify_interface(conn, vendor, interface):
+
+    details = get_interface_details(
+        conn,
+        vendor,
+        interface
+    )
+
+    valid, reason = validate_interface(
+        interface,
+        details,
+        vendor
+    )
+
+    return valid, reason, details
+
+
+def main():
+
+    print("\n===== MULTI-VENDOR PORT BOUNCE =====")
+
+    hostname = input("Switch Hostname/IP: ").strip()
+
+    print("\nSelect Vendor:")
+    for key, value in VENDORS.items():
+        print(f"{key}. {value[0]}")
+
+    choice = input("Choice (1-4): ").strip()
 
     if choice not in VENDORS:
-        print("Invalid vendor selection")
+        print("Invalid vendor")
         return
 
     vendor_name, device_type = VENDORS[choice]
 
-    interface = input("Enter Interface: ").strip()
+    interface = input("Interface: ").strip()
 
-    if not hostname or not re.fullmatch(r"[A-Za-z0-9_.:-]+", hostname):
-        print("Invalid hostname/IP")
+    if not re.fullmatch(
+        r"[A-Za-z][A-Za-z0-9/_.:-]*",
+        interface
+    ):
+        print("Invalid interface")
         return
 
-    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9/_.:-]*", interface):
-        print("Invalid interface name")
+    if not hostname:
+        print("Hostname required")
         return
 
-    # Block obvious management and aggregate interfaces.
-    # This is not a complete production safety policy.
-    blocked = (
-        "mgmt", "management", "fxp", "me0",
-        "vlan", "loopback", "lo0",
-        "port-channel", "po", "ae", "irb"
-    )
-
-    if interface.lower().startswith(blocked):
-        print("Protected interface type. Operation blocked.")
-        return
-
-    username = input("Enter SSH Username: ").strip()
-    password = getpass("Enter SSH Password: ")
-
-    print("\n========== OPERATION DETAILS ==========")
-    print(f"Switch    : {hostname}")
-    print(f"Vendor    : {vendor_name}")
-    print(f"Interface : {interface}")
-    print("Downtime  : 5 seconds minimum")
-    print("=======================================\n")
-
-    confirm = input(
-        "WARNING: This will interrupt connectivity. "
-        "Type YES to continue: "
-    )
-
-    if confirm != "YES":
-        print("Operation cancelled.")
-        return
+    username = input("SSH Username: ").strip()
+    password = getpass("SSH Password: ")
 
     device = {
         "device_type": device_type,
@@ -84,107 +260,148 @@ def port_bounce():
         "timeout": 20
     }
 
-    connection = None
+    conn = None
     disabled = False
 
     try:
-        print("\nConnecting to switch...")
 
-        connection = ConnectHandler(**device)
+        print("\nConnecting via SSH...")
 
-        print("SSH connection successful.")
+        conn = ConnectHandler(**device)
 
-        if device_type == "juniper_junos":
+        print("Connected successfully.")
 
-            print("Disabling interface...")
+        # PRE-CHECK
+        before = get_interface_details(
+            conn,
+            device_type,
+            interface
+        )
 
-            connection.send_config_set(
-                [f"set interfaces {interface} disable"],
-                exit_config_mode=False
+        display_interface_details(
+            hostname,
+            interface,
+            before
+        )
+
+        valid, reason = validate_interface(
+            interface,
+            before,
+            device_type
+        )
+
+        if not valid:
+            print(f"PRE-CHECK FAILED: {reason}")
+            logging.warning(
+                "BLOCKED | %s | %s | %s",
+                hostname, interface, reason
             )
-            connection.commit()
-            disabled = True
+            return
 
-            print("Waiting 5 seconds...")
-            time.sleep(5)
+        print("PRE-CHECK PASSED")
 
-            print("Enabling interface...")
+        print("\nWARNING: Port will be disabled temporarily.")
 
-            connection.send_config_set(
-                [f"delete interfaces {interface} disable"],
-                exit_config_mode=False
-            )
-            connection.commit()
+        confirm = input(
+            "Type YES to execute port bounce: "
+        )
+
+        if confirm != "YES":
+            print("Cancelled.")
+            return
+
+        # SHUTDOWN
+        print("\nDisabling interface...")
+
+        # Set recovery intent before issuing the command.
+        disabled = True
+
+        change_interface(
+            conn,
+            device_type,
+            interface,
+            True
+        )
+
+        print("Waiting 5 seconds...")
+        time.sleep(5)
+
+        # NO SHUTDOWN
+        print("Enabling interface...")
+
+        change_interface(
+            conn,
+            device_type,
+            interface,
+            False
+        )
+
+        # POST-CHECK
+        print("\nRunning post-check...")
+
+        verified, reason, after = verify_interface(
+            conn,
+            device_type,
+            interface
+        )
+
+        print("\n========== POST-CHECK ==========")
+        print(after["status"])
+        print("================================")
+
+        if verified:
             disabled = False
+
+            print("\nSUCCESS: Interface administratively enabled.")
+
+            logging.info(
+                "SUCCESS | %s | %s | %s",
+                hostname, interface, username
+            )
 
         else:
+            print(f"\nVERIFICATION FAILED: {reason}")
 
-            print("Disabling interface...")
-
-            connection.send_config_set([
-                f"interface {interface}",
-                "shutdown"
-            ])
-            disabled = True
-
-            print("Waiting 5 seconds...")
-            time.sleep(5)
-
-            print("Enabling interface...")
-
-            connection.send_config_set([
-                f"interface {interface}",
-                "no shutdown"
-            ])
-            disabled = False
-
-        print("\nPort bounce commands completed.")
-
-        logging.info(
-            "SUCCESS | Switch=%s | Vendor=%s | Interface=%s | User=%s",
-            hostname, vendor_name, interface, username
-        )
+            logging.error(
+                "VERIFY FAILED | %s | %s | %s",
+                hostname, interface, reason
+            )
 
     except Exception as error:
 
-        print(f"\nOperation failed: {error}")
+        print(f"\nERROR: {error}")
 
-        logging.error(
-            "FAILED | Switch=%s | Interface=%s | Error=%s",
-            hostname, interface, error
+        logging.exception(
+            "FAILED | %s | %s",
+            hostname, interface
         )
 
     finally:
 
-        if connection:
+        if conn:
 
             if disabled:
-                print("Attempting interface recovery...")
+                print("\nAttempting interface recovery...")
 
                 try:
-                    if device_type == "juniper_junos":
-                        connection.send_config_set(
-                            [f"delete interfaces {interface} disable"],
-                            exit_config_mode=False
-                        )
-                        connection.commit()
-                    else:
-                        connection.send_config_set([
-                            f"interface {interface}",
-                            "no shutdown"
-                        ])
-
-                    print("Recovery commands sent.")
-
-                except Exception as recovery_error:
-                    print(f"CRITICAL: Recovery failed: {recovery_error}")
-                    logging.critical(
-                        "RECOVERY FAILED | Switch=%s | Interface=%s | Error=%s",
-                        hostname, interface, recovery_error
+                    change_interface(
+                        conn,
+                        device_type,
+                        interface,
+                        False
                     )
 
-            connection.disconnect()
+                    print("Recovery command sent.")
+
+                except Exception as error:
+                    print(f"CRITICAL: Recovery failed: {error}")
+                    logging.critical(
+                        "RECOVERY FAILED | %s | %s | %s",
+                        hostname, interface, error
+                    )
+
+            conn.disconnect()
 
 
 if __name__ == "__main__":
-    port_bounce()
+    main()
